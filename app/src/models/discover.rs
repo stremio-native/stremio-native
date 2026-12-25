@@ -575,6 +575,7 @@ pub fn sync(
         fingerprint.str(&item.r#type);
         fingerprint.str(&item.name);
         fingerprint.optional_str(item.poster.as_ref().map(url::Url::as_str));
+        fingerprint.optional_str(item.background.as_ref().map(url::Url::as_str));
         fingerprint.optional_str(item.release_info.as_deref());
         fingerprint.optional_str(item.behavior_hints.default_video_id.as_deref());
     }

@@ -18,7 +18,7 @@ use crate::{
 use core_env::DesktopEnv;
 use slint::{ComponentHandle, Model, ModelRc};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ops::Range,
     sync::{Arc, Mutex, OnceLock},
 };
@@ -31,7 +31,7 @@ use stremio_core::{
         Runtime, RuntimeAction,
         msg::{Action, ActionCatalogsWithExtra},
     },
-    types::{addon::Descriptor, resource::MetaItemPreview},
+    types::{addon::Descriptor, resource::MetaItemPreview, streams::StreamsItemKey},
 };
 
 const CATALOG_PREVIEW_SIZE: usize = 10;
@@ -300,6 +300,7 @@ pub(crate) fn fingerprint_catalog_projection(
                         fingerprint.str(&item.r#type);
                         fingerprint.str(&item.name);
                         fingerprint.optional_str(item.poster.as_ref().map(url::Url::as_str));
+                        fingerprint.optional_str(item.background.as_ref().map(url::Url::as_str));
                         fingerprint.optional_str(item.release_info.as_deref());
                         fingerprint.optional_str(item.behavior_hints.default_video_id.as_deref());
                     }
@@ -376,6 +377,8 @@ pub(crate) fn project_catalog_section(
 }
 
 pub(crate) fn catalog_media_card(item: &MetaItemPreview) -> MediaCardItem {
+    let poster = crate::image_cache::preferred_art(item.poster.as_ref(), item.background.as_ref());
+    let poster_url = poster.map(url::Url::as_str).unwrap_or_default();
     MediaCardItem {
         id: item.id.as_str().into(),
         media_type: item.r#type.as_str().into(),
@@ -386,13 +389,14 @@ pub(crate) fn catalog_media_card(item: &MetaItemPreview) -> MediaCardItem {
             .unwrap_or_default()
             .into(),
         title: item.name.as_str().into(),
-        poster_url: item
-            .poster
+        poster_url: poster_url.into(),
+        fallback_url: item
+            .background
             .as_ref()
             .map(url::Url::as_str)
             .unwrap_or_default()
             .into(),
-        poster: crate::image_cache::get_cached_image(&item.poster),
+        poster: crate::image_cache::get_cached_image_url(poster_url),
         description: item.release_info.as_deref().unwrap_or_default().into(),
         show_checkmark: false,
         show_progress: false,
@@ -400,6 +404,15 @@ pub(crate) fn catalog_media_card(item: &MetaItemPreview) -> MediaCardItem {
         new_videos: 0,
         can_play: false,
     }
+}
+
+fn has_saved_stream(keys: &HashSet<StreamsItemKey>, meta_id: &str, video_id: Option<&str>) -> bool {
+    video_id.is_some_and(|video_id| {
+        keys.contains(&StreamsItemKey {
+            meta_id: meta_id.to_owned(),
+            video_id: video_id.to_owned(),
+        })
+    })
 }
 
 /// Reproduce `LibraryItemDeepLinks` plus the web client's
@@ -491,34 +504,39 @@ pub(crate) fn refresh_cached_media_images(ui: &MainWindow, urls: &[String]) -> u
         .iter()
         .filter_map(|url| cached_image(url).map(|image| (url.as_str(), image)))
         .collect::<HashMap<_, _>>();
+    let missing: HashSet<&str> = urls
+        .iter()
+        .map(String::as_str)
+        .filter(|url| crate::image_cache::missing_art(url))
+        .collect();
     let mut updated = 0;
 
-    updated += patch_cards(&ui.get_board_continue_watching(), &images);
+    updated += patch_cards(&ui.get_board_continue_watching(), &images, &missing);
     let sections = ui.get_board_sections();
     for index in 0..sections.row_count() {
         if let Some(section) = sections.row_data(index) {
-            updated += patch_cards(&section.items, &images);
+            updated += patch_cards(&section.items, &images, &missing);
         }
     }
 
     let discover = ui.get_discover_rows();
     for index in 0..discover.row_count() {
         if let Some(row) = discover.row_data(index) {
-            updated += patch_cards(&row.cols, &images);
+            updated += patch_cards(&row.cols, &images, &missing);
         }
     }
 
     let library = ui.get_library_rows();
     for index in 0..library.row_count() {
         if let Some(row) = library.row_data(index) {
-            updated += patch_cards(&row.cols, &images);
+            updated += patch_cards(&row.cols, &images, &missing);
         }
     }
 
     let search = ui.get_search_sections();
     for index in 0..search.row_count() {
         if let Some(section) = search.row_data(index) {
-            updated += patch_cards(&section.items, &images);
+            updated += patch_cards(&section.items, &images, &missing);
         }
     }
 
@@ -534,6 +552,33 @@ pub(crate) fn refresh_cached_media_images(ui: &MainWindow, urls: &[String]) -> u
         updated += 1;
     }
 
+    // A missing image has no decoded buffer, so handle its notification
+    // before looking up successful downloads in the refresh map.
+    let poster = ui.get_detail_poster_url();
+    let background = ui.get_detail_background_url();
+    for (primary, alternative) in [(&poster, &background), (&background, &poster)] {
+        if alternative.is_empty()
+            || primary == alternative
+            || !missing.contains(primary.as_str())
+            || crate::image_cache::missing_art(alternative.as_str())
+        {
+            continue;
+        }
+        let image = crate::image_cache::get_cached_image_url(alternative.as_str());
+        crate::image_cache::request_image(alternative.as_str());
+        if primary == &poster {
+            ui.set_detail_poster_url(alternative.clone());
+            ui.set_detail_poster(image.clone());
+            if ui.get_discover_preview_poster_url() == poster {
+                ui.set_discover_preview_poster_url(alternative.clone());
+                ui.set_discover_preview_poster(image);
+            }
+        } else {
+            ui.set_detail_background_url(alternative.clone());
+            ui.set_detail_background(image);
+        }
+        updated += 1;
+    }
     let detail_poster_url = ui.get_detail_poster_url();
     if let Some(poster) = images.get(detail_poster_url.as_str()) {
         ui.set_detail_poster(poster.clone());
@@ -586,16 +631,29 @@ fn cached_image(url: &str) -> Option<slint::Image> {
     (image.size().width > 0).then_some(image)
 }
 
-fn patch_cards(model: &ModelRc<MediaCardItem>, images: &HashMap<&str, slint::Image>) -> usize {
+pub(crate) fn patch_cards(
+    model: &ModelRc<MediaCardItem>,
+    images: &HashMap<&str, slint::Image>,
+    missing: &HashSet<&str>,
+) -> usize {
     let mut updated = 0;
     for index in 0..model.row_count() {
         let Some(mut card) = model.row_data(index) else {
             continue;
         };
-        let Some(poster) = images.get(card.poster_url.as_str()) else {
+        if let Some(poster) = images.get(card.poster_url.as_str()) {
+            card.poster = poster.clone();
+        } else if missing.contains(card.poster_url.as_str())
+            && !card.fallback_url.is_empty()
+            && card.fallback_url != card.poster_url
+            && !crate::image_cache::missing_art(card.fallback_url.as_str())
+        {
+            card.poster_url = card.fallback_url.clone();
+            card.poster = crate::image_cache::get_cached_image_url(card.poster_url.as_str());
+            crate::image_cache::request_image(card.poster_url.as_str());
+        } else {
             continue;
-        };
-        card.poster = poster.clone();
+        }
         model.set_row_data(index, card);
         updated += 1;
     }
@@ -695,6 +753,20 @@ mod tests {
         let range = bounded_catalog_load_range(50, 20, 24, |_| false);
 
         assert_eq!(range, None);
+    }
+
+    #[test]
+    fn catalog_without_poster_uses_background() {
+        let item: MetaItemPreview = serde_json::from_value(serde_json::json!({
+            "id": "test", "type": "movie", "name": "Movie",
+            "background": "https://example.org/background.jpg"
+        }))
+        .unwrap();
+        let card = catalog_media_card(&item);
+        assert_eq!(
+            card.poster_url.as_str(),
+            "https://example.org/background.jpg"
+        );
     }
 
     #[test]
