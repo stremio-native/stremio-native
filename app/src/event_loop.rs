@@ -108,7 +108,7 @@ fn schedule_debrid_annotations(
         if providers.is_empty() {
             return;
         }
-        let checks = candidates.into_iter().map(|(selection_id, hash)| {
+        let checks = candidates.into_iter().map(|hash| {
             let providers = providers.clone();
             async move {
                 let results = futures::future::join_all(
@@ -130,7 +130,7 @@ fn schedule_debrid_annotations(
                 } else {
                     None
                 };
-                available.map(|available| (selection_id, available))
+                available.map(|available| (hash, available))
             }
         });
         let availability = futures::future::join_all(checks)
@@ -146,7 +146,9 @@ fn schedule_debrid_annotations(
             playback_selections.rebuild(&model.meta_details, &model.ctx.profile.addons)
         };
         let _ = slint::invoke_from_event_loop(move || {
-            if let Some(ui) = ui_weak.upgrade() {
+            if playback_selections.generation() == generation
+                && let Some(ui) = ui_weak.upgrade()
+            {
                 project_stream_selection_views(&ui, &ui_weak, views);
             }
         });
@@ -405,7 +407,8 @@ pub fn start_event_loop(
                         || fields.contains(&AppModelField::ContinueWatching)
                         || fields.contains(&AppModelField::ContinueWatchingPreview)
                         || fields.contains(&AppModelField::Board)
-                        || profile_catalogs_changed)
+                        // Saved streams can change independently of the catalog.
+                        || fields.contains(&AppModelField::Ctx))
                         && active_tab == 0;
                     let discover_tab =
                         crate::Tab::try_from(active_tab).is_ok_and(crate::Tab::is_discovery);
@@ -612,8 +615,10 @@ pub fn start_event_loop(
                     } else {
                         Default::default()
                     };
+                    let selection_generation = playback_selections.generation();
                     let stream_selection_fingerprint = details_stream_sync_needed.then(|| {
                         let mut fingerprint = models::Fingerprint::new();
+                        fingerprint.u64(selection_generation);
                         for stream in &stream_selection_views {
                             fingerprint.str(&stream.id);
                             fingerprint.str(&stream.name);
@@ -814,7 +819,10 @@ pub fn start_event_loop(
                             }
 
                             // Sync stream links only for the route that requested them.
-                            if details_stream_sync_needed && details_patch_allowed {
+                            if details_stream_sync_needed
+                                && details_patch_allowed
+                                && playback_selections_for_sync.generation() == selection_generation
+                            {
                                 ui.set_detail_trailer_selection_id(
                                     trailer_selection_id.as_deref().unwrap_or_default().into(),
                                 );
