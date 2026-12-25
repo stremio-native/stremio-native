@@ -883,18 +883,13 @@ pub fn sync(
     ui.set_detail_year(detail_released_date.as_ref().into());
     ui.set_detail_runtime(detail_runtime.into());
     ui.set_detail_rating(detail_rating.into());
-    ui.set_detail_poster_url(
-        meta_item
-            .preview
-            .poster
-            .as_ref()
-            .map(url::Url::as_str)
-            .unwrap_or_default()
-            .into(),
+    let poster_url = crate::image_cache::preferred_art(
+        meta_item.preview.poster.as_ref(),
+        meta_item.preview.background.as_ref(),
     );
-    ui.set_detail_poster(crate::image_cache::get_poster_image(
-        &meta_item.preview.poster,
-        ui_weak,
+    ui.set_detail_poster_url(poster_url.map(url::Url::as_str).unwrap_or_default().into());
+    ui.set_detail_poster(crate::image_cache::get_poster_image_ref(
+        poster_url, ui_weak,
     ));
     let logo_url = meta_item
         .preview
@@ -907,11 +902,10 @@ pub fn sync(
         &meta_item.preview.logo,
         ui_weak,
     ));
-    let background = meta_item
-        .preview
-        .background
-        .as_ref()
-        .or(meta_item.preview.poster.as_ref());
+    let background = crate::image_cache::preferred_art(
+        meta_item.preview.background.as_ref(),
+        meta_item.preview.poster.as_ref(),
+    );
     ui.set_detail_background_url(background.map(url::Url::as_str).unwrap_or_default().into());
     ui.set_detail_background(crate::image_cache::get_poster_image_ref(
         background, ui_weak,
@@ -930,15 +924,9 @@ pub fn sync(
         ui.set_discover_has_preview(true);
 
         ui.set_discover_preview_poster_url(
-            meta_item
-                .preview
-                .poster
-                .as_ref()
-                .map(url::Url::as_str)
-                .unwrap_or_default()
-                .into(),
+            poster_url.map(url::Url::as_str).unwrap_or_default().into(),
         );
-        let poster = crate::image_cache::get_poster_image(&meta_item.preview.poster, ui_weak);
+        let poster = crate::image_cache::get_poster_image_ref(poster_url, ui_weak);
         ui.set_discover_preview_poster(poster);
         ui.set_discover_preview_logo_url(logo_url.into());
         let logo = crate::image_cache::get_poster_image(&meta_item.preview.logo, ui_weak);
@@ -977,7 +965,7 @@ pub fn sync(
         ui.set_detail_runtime(detail_runtime.into());
         ui.set_detail_rating(detail_rating.into());
 
-        let poster = crate::image_cache::get_poster_image(&meta_item.preview.poster, ui_weak);
+        let poster = crate::image_cache::get_poster_image_ref(poster_url, ui_weak);
         ui.set_detail_poster(poster);
         let logo = crate::image_cache::get_poster_image(&meta_item.preview.logo, ui_weak);
         ui.set_detail_logo(logo);

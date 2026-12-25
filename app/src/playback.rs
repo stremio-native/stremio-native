@@ -1,8 +1,8 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         RwLock,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
 };
 
@@ -62,33 +62,63 @@ fn stream_selection_id(resource_index: usize, stream_index: usize) -> String {
     format!("stream:{resource_index}:{stream_index}")
 }
 
+/// One lock keeps episode changes and late availability results atomic.
+#[derive(Default)]
+struct SelectionState {
+    entries: HashMap<String, RegisteredSelection>,
+    trailer_id: Option<String>,
+    source_key: Option<(String, String, Option<String>)>,
+    generation: u64,
+    hashes: HashSet<String>,
+    availability: HashMap<String, stream_ranking::DebridAvailability>,
+}
+
+impl SelectionState {
+    fn select(&mut self, key: Option<(String, String, Option<String>)>, hashes: HashSet<String>) {
+        if self.source_key != key {
+            self.availability.clear();
+        }
+        if self.source_key != key || self.hashes != hashes {
+            self.generation = self.generation.wrapping_add(1);
+            self.source_key = key;
+            self.hashes = hashes;
+            self.availability
+                .retain(|hash, _| self.hashes.contains(hash));
+        }
+    }
+}
+
+fn torrent_hash(stream: &Stream) -> Option<String> {
+    match &stream.source {
+        stremio_core::types::resource::StreamSource::Torrent { info_hash, .. } => {
+            Some(hex::encode(info_hash))
+        }
+        _ => None,
+    }
+}
+
 /// Keeps full core stream selections out of the Slint presentation model.
 #[derive(Default)]
 pub struct PlaybackSelections {
-    entries: RwLock<HashMap<String, RegisteredSelection>>,
-    trailer_id: RwLock<Option<String>>,
+    state: RwLock<SelectionState>,
     ranking_mode: AtomicU8,
     show_filtered: AtomicBool,
-    source_generation: AtomicU64,
-    source_key: RwLock<String>,
-    debrid_availability: RwLock<HashMap<String, stream_ranking::DebridAvailability>>,
 }
 
 impl PlaybackSelections {
     pub fn clear(&self) {
-        self.entries
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-        *self
-            .trailer_id
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-        self.debrid_availability
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-        self.source_generation.fetch_add(1, Ordering::AcqRel);
+        let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
+        *state = SelectionState {
+            generation: state.generation.wrapping_add(1),
+            ..Default::default()
+        };
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.state
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .generation
     }
 
     /// Atomically replaces visible stream selections and returns their UI views.
@@ -107,29 +137,31 @@ impl PlaybackSelections {
                     .find(|resource| resource.request.path.eq_no_extra(&selected.meta_path))
             })
             .map(|resource| resource.request.clone());
-        let source_key = meta_request
-            .as_ref()
-            .map(|request| format!("{}:{}", request.path.r#type, request.path.id))
-            .unwrap_or_default();
-        let source_changed = {
-            let mut current = self
-                .source_key
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if *current == source_key {
-                false
-            } else {
-                *current = source_key;
-                true
-            }
-        };
-        if source_changed {
-            self.source_generation.fetch_add(1, Ordering::AcqRel);
-            self.debrid_availability
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clear();
-        }
+        let source_key = details.selected.as_ref().map(|selected| {
+            (
+                selected.meta_path.r#type.clone(),
+                selected.meta_path.id.clone(),
+                selected
+                    .stream_path
+                    .as_ref()
+                    .map(|path| path.id.clone())
+                    .or_else(|| {
+                        details
+                            .streams
+                            .first()
+                            .map(|resource| resource.request.path.id.clone())
+                    }),
+            )
+        });
+        let hashes = details
+            .streams
+            .iter()
+            .filter_map(|resource| resource.content.as_ref()?.ready())
+            .flatten()
+            .filter_map(torrent_hash)
+            .collect();
+        let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
+        state.select(source_key, hashes);
 
         let mut next_entries = HashMap::new();
         let mut views = Vec::new();
@@ -255,12 +287,8 @@ impl PlaybackSelections {
                     original_index: rank_inputs.len(),
                     size_bytes,
                     seeders,
-                    debrid: self
-                        .debrid_availability
-                        .read()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .get(&stream_selection_id(resource_index, stream_index))
-                        .copied(),
+                    debrid: torrent_hash(stream)
+                        .and_then(|hash| state.availability.get(&hash).copied()),
                 });
             }
         }
@@ -303,22 +331,17 @@ impl PlaybackSelections {
                 .unwrap_or(usize::MAX)
         });
 
-        match self.entries.write() {
-            Ok(mut entries) => *entries = next_entries,
-            Err(poisoned) => *poisoned.into_inner() = next_entries,
-        }
-        match self.trailer_id.write() {
-            Ok(mut current) => *current = trailer_id,
-            Err(poisoned) => *poisoned.into_inner() = trailer_id,
-        }
+        state.entries = next_entries;
+        state.trailer_id = trailer_id;
         views
     }
 
     pub fn trailer_id(&self) -> Option<String> {
-        match self.trailer_id.read() {
-            Ok(id) => id.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
+        self.state
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .trailer_id
+            .clone()
     }
 
     pub fn set_ranking_mode(&self, mode: stream_ranking::RankingMode) {
@@ -340,26 +363,15 @@ impl PlaybackSelections {
         self.show_filtered.store(show, Ordering::Release);
     }
 
-    pub fn debrid_candidates(&self) -> (u64, Vec<(String, String)>) {
-        let availability = self
-            .debrid_availability
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entries = self
-            .entries
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let candidates = entries
+    pub fn debrid_candidates(&self) -> (u64, Vec<String>) {
+        let state = self.state.read().unwrap_or_else(|p| p.into_inner());
+        let candidates = state
+            .hashes
             .iter()
-            .filter(|(id, _)| !availability.contains_key(*id))
-            .filter_map(|(id, entry)| match &entry.selected.stream.source {
-                stremio_core::types::resource::StreamSource::Torrent { info_hash, .. } => {
-                    Some((id.clone(), hex::encode(info_hash)))
-                }
-                _ => None,
-            })
+            .filter(|hash| !state.availability.contains_key(*hash))
+            .cloned()
             .collect();
-        (self.source_generation.load(Ordering::Acquire), candidates)
+        (state.generation, candidates)
     }
 
     pub fn apply_debrid_availability(
@@ -367,13 +379,11 @@ impl PlaybackSelections {
         generation: u64,
         availability: HashMap<String, stream_ranking::DebridAvailability>,
     ) -> bool {
-        if self.source_generation.load(Ordering::Acquire) != generation {
+        let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
+        if state.generation != generation {
             return false;
         }
-        self.debrid_availability
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .extend(availability);
+        state.availability.extend(availability);
         true
     }
 
@@ -450,11 +460,9 @@ impl PlaybackSelections {
 
     /// Resolves an opaque UI ID back to the full core selection and label.
     pub fn resolve(&self, id: &str) -> Option<(Selected, String)> {
-        let entries = match self.entries.read() {
-            Ok(entries) => entries,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        entries
+        let state = self.state.read().unwrap_or_else(|p| p.into_inner());
+        state
+            .entries
             .get(id)
             .map(|entry| (entry.selected.clone(), entry.stream_name.clone()))
     }
@@ -523,6 +531,28 @@ fn ranking_mode_byte(mode: stream_ranking::RankingMode) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::stream_selection_id;
+
+    #[test]
+    fn availability_is_bound_to_episode_and_content() {
+        use stream_ranking::DebridAvailability::Cached;
+        let selections = super::PlaybackSelections::default();
+        let select = |episode: &str, hash: &str| {
+            selections.state.write().unwrap().select(
+                Some(("series".into(), "series1".into(), Some(episode.into()))),
+                [hash.to_owned()].into(),
+            );
+        };
+        select("1", "a");
+        let first = selections.generation();
+        select("2", "a");
+        assert!(!selections.apply_debrid_availability(first, [("a".into(), Cached)].into()));
+        let second = selections.generation();
+        assert!(selections.apply_debrid_availability(second, [("a".into(), Cached)].into()));
+        assert!(selections.debrid_candidates().1.is_empty());
+        select("2", "b");
+        assert_eq!(selections.debrid_candidates().1, vec!["b"]);
+        assert!(!selections.apply_debrid_availability(second, [("a".into(), Cached)].into()));
+    }
 
     #[test]
     fn stream_selection_ids_are_stable_and_resource_scoped() {

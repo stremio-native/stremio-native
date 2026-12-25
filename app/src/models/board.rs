@@ -241,16 +241,35 @@ pub fn sync(
         ui.set_board_show_server_warning(show_warning);
     }
 
+    let saved_stream_keys = runtime
+        .model()
+        .ok()
+        .map(|model| {
+            model
+                .ctx
+                .streams
+                .items
+                .keys()
+                .cloned()
+                .collect::<std::collections::HashSet<_>>()
+        })
+        .unwrap_or_default();
     let mut fingerprint = Fingerprint::new();
     for item in &continue_watching.items {
         let library_item = &item.library_item;
         fingerprint.str(&library_item.id);
         fingerprint.str(&library_item.r#type);
         fingerprint.optional_str(library_item.state.video_id.as_deref());
+        fingerprint.bool(library_item.state.time_offset > 0);
         fingerprint.optional_str(library_item.behavior_hints.default_video_id.as_deref());
         fingerprint.str(&library_item.name);
         fingerprint.optional_str(library_item.poster.as_ref().map(Url::as_str));
         fingerprint.u64(library_item.progress().to_bits());
+        fingerprint.bool(super::has_saved_stream(
+            &saved_stream_keys,
+            &library_item.id,
+            library_item.state.video_id.as_deref(),
+        ));
         fingerprint.usize(item.notifications);
     }
     for addon in addons {
@@ -269,19 +288,6 @@ pub fn sync(
     // 1. Sync Continue Watching
     let continue_watching_items: Vec<MediaCardItem> = {
         let _span = tracing::info_span!("sync_continue_watching").entered();
-        let saved_stream_keys = runtime
-            .model()
-            .ok()
-            .map(|model| {
-                model
-                    .ctx
-                    .streams
-                    .items
-                    .keys()
-                    .cloned()
-                    .collect::<std::collections::HashSet<_>>()
-            })
-            .unwrap_or_default();
         let mut items = Vec::with_capacity(continue_watching.items.len());
         for item in &continue_watching.items {
             let library_item = &item.library_item;
@@ -304,22 +310,18 @@ pub fn sync(
                     .map(Url::as_str)
                     .unwrap_or_default()
                     .into(),
+                fallback_url: Default::default(),
                 poster: crate::image_cache::get_cached_image(&library_item.poster),
                 description: library_item.r#type.as_str().into(),
                 show_checkmark: false,
                 show_progress: prog > 0.0,
                 progress_value: (prog / 100.0).clamp(0.0, 1.0) as f32,
                 new_videos: i32::try_from(item.notifications.min(99)).unwrap_or(99),
-                can_play: library_item
-                    .state
-                    .video_id
-                    .as_ref()
-                    .is_some_and(|video_id| {
-                        saved_stream_keys.contains(&StreamsItemKey {
-                            meta_id: library_item.id.clone(),
-                            video_id: video_id.clone(),
-                        })
-                    }),
+                can_play: super::has_saved_stream(
+                    &saved_stream_keys,
+                    &library_item.id,
+                    library_item.state.video_id.as_deref(),
+                ),
             });
         }
         items
@@ -403,6 +405,10 @@ pub fn sync(
 fn section_data_fingerprint(section: &BoardSection) -> SyncFingerprint {
     let mut fp = Fingerprint::new();
     fp.str(section.title.as_str());
+    fp.str(section.r_type.as_str());
+    fp.str(section.catalog_id.as_str());
+    fp.str(section.addon_base.as_str());
+    fp.u64(section.catalog_index as u64);
     fp.bool(section.loading);
     fp.str(section.error_message.as_str());
     fp.bool(section.is_continue_watching);
@@ -415,9 +421,44 @@ fn section_data_fingerprint(section: &BoardSection) -> SyncFingerprint {
             fp.str(item.media_type.as_str());
             fp.str(item.title.as_str());
             fp.str(item.poster_url.as_str());
+            fp.str(item.fallback_url.as_str());
+            fp.str(item.video_id.as_str());
+            fp.str(item.description.as_str());
+            fp.bool(item.show_checkmark);
+            fp.bool(item.can_play);
+            fp.u64(item.progress_value.to_bits().into());
             fp.bool(item.show_progress);
             fp.usize(item.new_videos.max(0) as usize);
         }
     }
     fp.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_episode_and_playability_refresh_the_row() {
+        let mut card = MediaCardItem {
+            show_progress: true,
+            progress_value: 0.1,
+            ..Default::default()
+        };
+        let fingerprint = |card: &MediaCardItem| {
+            section_data_fingerprint(&BoardSection {
+                items: slint::ModelRc::new(slint::VecModel::from(vec![card.clone()])),
+                ..Default::default()
+            })
+        };
+        let before = fingerprint(&card);
+        card.progress_value = 0.4;
+        let progress = fingerprint(&card);
+        assert_ne!(before, progress);
+        card.video_id = "episode-2".into();
+        let episode = fingerprint(&card);
+        assert_ne!(progress, episode);
+        card.can_play = true;
+        assert_ne!(episode, fingerprint(&card));
+    }
 }

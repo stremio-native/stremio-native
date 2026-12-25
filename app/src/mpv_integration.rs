@@ -116,7 +116,7 @@ mod tests {
         let inbox = PlaybackEventInbox::default();
         inbox.push(state_at(1.0));
         inbox.push(state_at(2.0));
-        inbox.push(PlaybackEvent::FileLoaded);
+        inbox.push(PlaybackEvent::FileLoaded(1));
         inbox.push(state_at(3.0));
 
         match inbox.recv().await {
@@ -125,7 +125,7 @@ mod tests {
         }
         assert!(matches!(
             inbox.recv().await,
-            Some(PlaybackEvent::FileLoaded)
+            Some(PlaybackEvent::FileLoaded(1))
         ));
         match inbox.recv().await {
             Some(PlaybackEvent::State(state)) => assert_eq!(state.time, 3.0),
@@ -210,6 +210,40 @@ mod tests {
             addon_origin("https://removed.example/manifest.json", &addons),
             UNKNOWN_SUBTITLE_ORIGIN
         );
+    }
+
+    #[test]
+    fn rejected_load_is_retryable_and_reloads_all_subtitles() {
+        let mut session = SessionState::default();
+        let url = "test-stream";
+        let rejected = session.submit_load(url.into(), None, |_| {
+            Err(playback_mpv::MpvError::CommandQueueFull)
+        });
+        assert!(rejected.result.is_err());
+        assert!(session.needs_load(url));
+        let accepted = session.submit_load(url.into(), None, |_| Ok(()));
+        assert!(!session.needs_load(url));
+        assert_ne!(accepted.id, rejected.id);
+        session.register_subtitles([external_subtitle("track1")]);
+        assert_eq!(session.on_file_loaded().len(), 1);
+        let retry = session.submit_load(url.into(), None, |_| Ok(()));
+        assert_ne!(accepted.id, retry.id);
+        assert!(session.take_pending_subtitles().is_empty());
+        assert_eq!(session.on_file_loaded().len(), 1);
+        session.submit_load("next".into(), None, |_| Ok(()));
+        assert!(session.on_file_loaded().is_empty());
+    }
+
+    #[test]
+    fn subtitle_burst_deduplicates_and_allows_retry_after_rejection() {
+        let mut session = SessionState::default();
+        session
+            .register_subtitles((0..600).map(|i| external_subtitle(&format!("track-{}", i % 300))));
+        let tracks = session.on_file_loaded();
+        assert_eq!(tracks.len(), 300);
+        session.release_subtitles(tracks.into_iter().map(|track| track.url));
+        assert_eq!(session.take_pending_subtitles().len(), 300);
+        assert!(session.take_pending_subtitles().is_empty());
     }
 
     #[test]
@@ -382,6 +416,8 @@ fn subtitle_origin(source_url: Option<&str>) -> Option<String> {
 #[derive(Default)]
 struct SessionState {
     url: Option<String>,
+    load_id: u64,
+    load_rejected: bool,
     subtitle_catalog: Vec<ExternalSubtitle>,
     loaded_subtitle_urls: HashSet<String>,
     media_loaded: bool,
@@ -420,7 +456,42 @@ struct SessionState {
     pending_pause_restore: Option<bool>,
 }
 
+struct LoadAttempt {
+    id: u64,
+    result: Result<(), playback_mpv::MpvError>,
+}
+
 impl SessionState {
+    fn needs_load(&self, url: &str) -> bool {
+        self.load_rejected || self.url.as_deref() != Some(url)
+    }
+
+    fn submit_load(
+        &mut self,
+        url: String,
+        start_at: Option<f64>,
+        send: impl FnOnce(PlaybackCommand) -> Result<(), playback_mpv::MpvError>,
+    ) -> LoadAttempt {
+        // Unique even across unloads, profile changes, and same-URL retries.
+        static NEXT_LOAD: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_LOAD.fetch_add(1, Ordering::Relaxed);
+        let result = send(PlaybackCommand::Load {
+            load_id: id,
+            url: url.clone(),
+            start_at,
+        });
+        self.load_id = id;
+        self.load_rejected = result.is_err();
+        self.load_requested_at = result.is_ok().then(Instant::now);
+        if self.url.as_ref() != Some(&url) {
+            self.begin_subtitle_source();
+        } else {
+            self.begin_subtitle_reload();
+        }
+        self.url = Some(url);
+        LoadAttempt { id, result }
+    }
+
     fn begin_subtitle_source(&mut self) {
         self.subtitle_catalog.clear();
         self.begin_subtitle_reload();
@@ -450,6 +521,12 @@ impl SessionState {
     fn on_file_loaded(&mut self) -> Vec<ExternalSubtitle> {
         self.media_loaded = true;
         self.take_pending_subtitles()
+    }
+
+    fn release_subtitles(&mut self, urls: impl IntoIterator<Item = String>) {
+        for url in urls {
+            self.loaded_subtitle_urls.remove(&url);
+        }
     }
 
     fn take_pending_subtitles(&mut self) -> Vec<ExternalSubtitle> {
@@ -500,22 +577,28 @@ fn collect_player_subtitles(
 fn send_external_subtitles(
     controller: &PlaybackController,
     subtitles: Vec<ExternalSubtitle>,
-    ui: &slint::Weak<MainWindow>,
+    load_id: u64,
+    session: &Mutex<SessionState>,
 ) {
     // Recorded here rather than at the call sites: subtitles reach MPV both
     // from `sync_player` and from the file-loaded handler, and only tracks whose
     // origin was registered can show their add-on name in the menu.
+    if subtitles.is_empty() {
+        return;
+    }
+    let mut current = lock_session(session);
+    if current.load_id != load_id {
+        return;
+    }
     record_subtitle_origins(&subtitles);
-    for subtitle in subtitles {
-        send_or_show(
-            controller,
-            PlaybackCommand::AddSubtitle {
-                url: subtitle.url,
-                title: subtitle.title,
-                language: subtitle.language,
-            },
-            ui,
-        );
+    let tracks: Vec<_> = subtitles
+        .into_iter()
+        .map(|subtitle| (subtitle.url, subtitle.title, subtitle.language))
+        .collect();
+    let urls: Vec<_> = tracks.iter().map(|(url, _, _)| url.clone()).collect();
+    if let Err(error) = controller.send(PlaybackCommand::AddSubtitles { load_id, tracks }) {
+        current.release_subtitles(urls);
+        tracing::warn!(%error, "External subtitles deferred until next sync");
     }
 }
 
@@ -1330,7 +1413,7 @@ impl NativePlaybackBridge {
             ui.set_error_message("The downloaded media file is no longer available.".into());
             return;
         }
-        {
+        let attempt = {
             let mut session = lock_session(&self.session);
             if let Some(task) = session.recovery_task.take() {
                 task.abort();
@@ -1340,37 +1423,21 @@ impl NativePlaybackBridge {
             }
             cancel_sleep_timer(&mut session);
             session.playback_generation = session.playback_generation.wrapping_add(1);
-            session.url = Some(url.clone());
-            session.begin_subtitle_source();
             session.last_time = 0;
             session.last_paused = None;
-            session.load_requested_at = Some(Instant::now());
             session.recovery.reset_for_source();
             session.episode_selector_meta_id = None;
             session.episode_selector_video_id = None;
             session.episode_selector_fingerprint = None;
-        }
+            session.submit_load(url, None, |command| self.controller.send(command))
+        };
         navigation.dispatch_and_project(ui, NavigationIntent::OpenPlayer);
         ui.set_player_title(title.into());
         ui.set_player_stream_name("Local media".into());
         ui.set_player_is_series(false);
-        ui.set_player_loading(true);
-        ui.set_player_error("".into());
-        ui.set_player_video_frame(slint::Image::default());
-        ui.set_player_has_video_frame(false);
-        ui.set_player_ab_loop_a(-1.0);
-        ui.set_player_ab_loop_b(-1.0);
-        log_command(
-            self.controller
-                .send(PlaybackCommand::SetAbLoop { a: None, b: None }),
-        );
-        log_command(self.controller.send(PlaybackCommand::Load {
-            url,
-            start_at: None,
-        }));
+        show_load_result(ui, &self.session, attempt, None);
     }
 
-    #[cfg_attr(feature = "profiling", hotpath::measure)]
     fn sync_episode_selector(
         &self,
         player: &Player,
@@ -1520,6 +1587,22 @@ impl NativePlaybackBridge {
             return;
         }
         let route_revision = navigation.snapshot().revision;
+        let show_stream_error = |message: String| {
+            let ui = ui.clone();
+            let navigation = navigation.clone();
+            let session = self.session.clone();
+            let load_id = lock_session(&session).load_id;
+            let _ = slint::invoke_from_event_loop(move || {
+                let route = navigation.snapshot();
+                if route.revision == route_revision
+                    && route.show_player()
+                    && lock_session(&session).load_id == load_id
+                    && let Some(ui) = ui.upgrade()
+                {
+                    display_player_error(&ui, message);
+                }
+            });
+        };
         self.sync_statistics_poll(player);
         if let Some(ui_upgraded) = ui.upgrade() {
             let model_guard = self.core.model().ok();
@@ -1533,17 +1616,14 @@ impl NativePlaybackBridge {
         let Some(Loadable::Ready((stream_urls, converted))) = player.stream.as_ref() else {
             self.sync_episode_selector(player, streams, ui);
             if let Some(Loadable::Err(error)) = player.stream.as_ref() {
-                show_player_error(ui, format!("Could not resolve this stream: {error}"));
+                show_stream_error(format!("Could not resolve this stream: {error}"));
             }
             return;
         };
         let Some(url) = youtube_watch_url(converted)
             .or_else(|| stream_urls.streaming_url.as_ref().map(ToString::to_string))
         else {
-            show_player_error(
-                ui,
-                "This stream does not provide a playable URL.".to_owned(),
-            );
+            show_stream_error("This stream does not provide a playable URL.".to_owned());
             return;
         };
 
@@ -1553,7 +1633,7 @@ impl NativePlaybackBridge {
             if navigation.snapshot().revision != route_revision || !navigation.is_player_visible() {
                 return;
             }
-            if session.url.as_deref() == Some(url.as_str()) {
+            if !session.needs_load(&url) {
                 None
             } else {
                 if let Some(task) = session.tidb_task.take() {
@@ -1577,8 +1657,6 @@ impl NativePlaybackBridge {
                     cancel_sleep_timer(&mut session);
                 }
                 session.playback_generation = session.playback_generation.wrapping_add(1);
-                session.url = Some(url.clone());
-                session.begin_subtitle_source();
                 let start_at = session.stream_switch_position.take().or(resume_at);
                 session.last_time = start_at.unwrap_or_default().round().max(0.0) as u64;
                 session.last_time_dispatch = None;
@@ -1586,43 +1664,30 @@ impl NativePlaybackBridge {
                 session.last_video_params = None;
                 session.video_hash_resolved = false;
                 session.cached_video_hash = None;
-                session.load_requested_at = Some(Instant::now());
                 session.last_discord_activity = None;
                 session.last_discord_projection_at = None;
                 session.last_discord_paused = None;
                 session.tidb_fetched_id = None;
                 session.tidb_segments.clear();
-                Some((session.playback_generation, url.clone(), start_at))
+                let attempt = session.submit_load(url.clone(), start_at, |command| {
+                    self.controller.send(command)
+                });
+                Some((session.playback_generation, attempt))
             }
         };
-        if let Some((generation, url, start_at)) = pending_load {
-            log_command(
-                self.controller
-                    .send(PlaybackCommand::SetAbLoop { a: None, b: None }),
-            );
-            self.thumbnails.begin_load(generation);
-            send_or_show(
-                &self.controller,
-                PlaybackCommand::Load { url, start_at },
-                ui,
-            );
-            let ui_for_update = ui.clone();
-            let navigation_for_update = navigation.clone();
+        if let Some((generation, attempt)) = pending_load {
+            if attempt.result.is_ok() {
+                self.thumbnails.begin_load(generation);
+            }
+            let session = self.session.clone();
+            let ui = ui.clone();
+            let navigation = navigation.clone();
             let _ = slint::invoke_from_event_loop(move || {
-                if navigation_for_update.snapshot().revision != route_revision
-                    || !navigation_for_update.is_player_visible()
+                if navigation.snapshot().revision == route_revision
+                    && navigation.is_player_visible()
+                    && let Some(ui) = ui.upgrade()
                 {
-                    return;
-                }
-                if let Some(ui) = ui_for_update.upgrade() {
-                    ui.set_player_error("".into());
-                    ui.set_player_video_frame(slint::Image::default());
-                    ui.set_player_has_video_frame(false);
-                    ui.set_player_loading(true);
-                    ui.set_player_buffering(false);
-                    ui.set_player_buffering_percent(0.0);
-                    ui.set_player_ab_loop_a(-1.0);
-                    ui.set_player_ab_loop_b(-1.0);
+                    show_load_result(&ui, &session, attempt, None);
                 }
             });
         }
@@ -1630,12 +1695,15 @@ impl NativePlaybackBridge {
         if !navigation.is_player_visible() {
             return;
         }
-        let pending_subtitles = {
+        let (load_id, pending_subtitles) = {
             let mut session = lock_session(&self.session);
+            if session.url.as_deref() != Some(url.as_str()) {
+                return;
+            }
             session.register_subtitles(collect_player_subtitles(player, addon_names));
-            session.take_pending_subtitles()
+            (session.load_id, session.take_pending_subtitles())
         };
-        send_external_subtitles(&self.controller, pending_subtitles, ui);
+        send_external_subtitles(&self.controller, pending_subtitles, load_id, &self.session);
     }
 
     fn install_callbacks(
@@ -2066,21 +2134,22 @@ impl NativePlaybackBridge {
             let weak = ui.as_weak();
             move || {
                 let snapshot = read_state(&state).clone();
-                let (url, last_time) = {
-                    let current = lock_session(&session);
-                    (current.url.clone(), current.last_time)
+                let attempt = {
+                    let mut current = lock_session(&session);
+                    let Some(url) = current.url.clone() else {
+                        return;
+                    };
+                    if let Some(task) = current.recovery_task.take() {
+                        task.abort();
+                    }
+                    current.recovery.reset_for_source();
+                    let start_at = (snapshot.duration > 0.0)
+                        .then_some(current.last_time.saturating_sub(3) as f64);
+                    current.submit_load(url, start_at, |command| controller.send(command))
                 };
-                let Some(url) = url else {
-                    return;
-                };
-                let start_at =
-                    (snapshot.duration > 0.0).then_some(last_time.saturating_sub(3) as f64);
                 if let Some(ui) = weak.upgrade() {
-                    ui.set_player_error("".into());
-                    ui.set_player_loading(true);
-                    ui.set_player_status_message("Retrying the same source…".into());
+                    show_load_result(&ui, &session, attempt, Some("Retrying the same source…"));
                 }
-                log_command(controller.send(PlaybackCommand::Load { url, start_at }));
             }
         });
 
@@ -2856,74 +2925,60 @@ impl NativePlaybackBridge {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RecoveryDisposition {
-    Scheduled,
-    InFlight,
-    Exhausted,
-    Unavailable,
-}
-
-fn schedule_automatic_recovery(
+fn recover_playback(
+    load_id: u64,
+    message: String,
     state: &PlaybackState,
     session: &Arc<Mutex<SessionState>>,
     controller: &Arc<OnceLock<PlaybackController>>,
     ui: &slint::Weak<MainWindow>,
     runtime_handle: &tokio::runtime::Handle,
-) -> RecoveryDisposition {
-    let Some(controller) = controller.get().cloned() else {
-        return RecoveryDisposition::Unavailable;
+) {
+    let mut current = lock_session(session);
+    let Some(url) = current.url.clone() else {
+        return;
     };
-    let (generation, url, start_at) = {
-        let mut current = lock_session(session);
-        if current
-            .recovery_task
-            .as_ref()
-            .is_some_and(|task| !task.is_finished())
-        {
-            return RecoveryDisposition::InFlight;
-        }
-        current.recovery_task = None;
-        if !current.recovery.claim_automatic_retry() {
-            return RecoveryDisposition::Exhausted;
-        }
-        let Some(url) = current.url.clone() else {
-            return RecoveryDisposition::Unavailable;
-        };
-        let start_at = (state.duration > 0.0).then_some(current.last_time.saturating_sub(3) as f64);
-        (current.playback_generation, url, start_at)
-    };
-
-    let task_session = session.clone();
-    let task_ui = ui.clone();
-    let task = runtime_handle.spawn(async move {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let current_source = {
-            let mut current = lock_session(&task_session);
-            let current_source = current.playback_generation == generation
-                && current.url.as_deref() == Some(url.as_str());
-            if current_source {
-                current.load_requested_at = Some(Instant::now());
-                current.begin_subtitle_reload();
-            }
-            current.recovery_task = None;
-            current_source
-        };
-        if !current_source {
-            tracing::debug!(generation, "discarded stale playback recovery callback");
-            return;
-        }
+    if current.load_id != load_id || current.recovery_task.is_some() {
+        return;
+    }
+    let ui = ui.clone();
+    let session = session.clone();
+    let Some(controller) = controller
+        .get()
+        .cloned()
+        .filter(|_| current.recovery.claim_automatic_retry())
+    else {
         let _ = slint::invoke_from_event_loop(move || {
-            if let Some(ui) = task_ui.upgrade() {
-                ui.set_player_error("".into());
-                ui.set_player_loading(true);
-                ui.set_player_status_message("Retrying the same source (1/1)…".into());
+            if lock_session(&session).load_id == load_id
+                && let Some(ui) = ui.upgrade()
+            {
+                display_player_error(&ui, message);
             }
         });
-        log_command(controller.send(PlaybackCommand::Load { url, start_at }));
-    });
-    lock_session(session).recovery_task = Some(task);
-    RecoveryDisposition::Scheduled
+        return;
+    };
+    let start_at = (state.duration > 0.0).then_some(current.last_time.saturating_sub(3) as f64);
+    current.recovery_task = Some(runtime_handle.spawn(async move {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let attempt = {
+            let mut current = lock_session(&session);
+            if current.load_id != load_id {
+                return;
+            }
+            current.recovery_task = None;
+            current.submit_load(url, start_at, |command| controller.send(command))
+        };
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = ui.upgrade() {
+                show_load_result(
+                    &ui,
+                    &session,
+                    attempt,
+                    Some("Retrying the same source (1/1)…"),
+                );
+            }
+        });
+    }));
 }
 
 fn consume_end_sleep_timer(session: &Arc<Mutex<SessionState>>) -> bool {
@@ -2977,6 +3032,9 @@ fn handle_event(
 ) {
     match event {
         PlaybackEvent::State(state) => {
+            if state.load_id != lock_session(session).load_id {
+                return;
+            }
             let previous = read_state(state_slot).clone();
             if previous.loading != state.loading
                 || previous.loaded != state.loaded
@@ -3021,9 +3079,12 @@ fn handle_event(
                 runtime_handle,
             );
         }
-        PlaybackEvent::FileLoaded => {
+        PlaybackEvent::FileLoaded(load_id) => {
             let (load_elapsed_ms, thumbnail_source, pause_restore, pending_subtitles) = {
                 let mut session = lock_session(session);
+                if session.load_id != load_id {
+                    return;
+                }
                 (
                     session
                         .load_requested_at
@@ -3043,7 +3104,7 @@ fn handle_event(
             }
             restore_stream_state(core, controller, ui);
             if let Some(controller) = controller.get() {
-                send_external_subtitles(controller, pending_subtitles, ui);
+                send_external_subtitles(controller, pending_subtitles, load_id, session);
             }
             if let (Some(controller), Some(paused)) = (controller.get(), pause_restore) {
                 log_command(controller.send(PlaybackCommand::SetPaused(paused)));
@@ -3060,7 +3121,14 @@ fn handle_event(
                 });
             }
         }
-        PlaybackEvent::Ended { reason, error } => {
+        PlaybackEvent::Ended {
+            load_id,
+            reason,
+            error,
+        } => {
+            if lock_session(session).load_id != load_id {
+                return;
+            }
             tracing::info!(?reason, error = error.as_deref(), "MPV playback ended");
             if reason == EndReason::Eof {
                 dispatch_player(core, ActionPlayer::Ended);
@@ -3105,24 +3173,16 @@ fn handle_event(
                         }
                     });
                 }
-            } else {
-                match schedule_automatic_recovery(
+            } else if reason == EndReason::Error {
+                recover_playback(
+                    load_id,
+                    error.unwrap_or_else(|| "Playback failed".to_owned()),
                     &read_state(state_slot),
                     session,
                     controller,
                     ui,
                     runtime_handle,
-                ) {
-                    RecoveryDisposition::Scheduled | RecoveryDisposition::InFlight => {}
-                    RecoveryDisposition::Exhausted | RecoveryDisposition::Unavailable => {
-                        show_player_error(
-                            ui,
-                            error.unwrap_or_else(|| {
-                                "Playback failed after retrying this source".to_owned()
-                            }),
-                        );
-                    }
-                }
+                );
             }
         }
         PlaybackEvent::FrameCaptured { request_id, path } => {
@@ -3226,20 +3286,17 @@ fn handle_event(
             }
         }
         PlaybackEvent::Warning(error) => tracing::warn!(%error, "MPV command failed"),
-        PlaybackEvent::Error(error) => {
-            tracing::error!(%error, "MPV playback error");
-            match schedule_automatic_recovery(
+        PlaybackEvent::Error { load_id, message } => {
+            tracing::error!(%message, "MPV playback error");
+            recover_playback(
+                load_id,
+                message,
                 &read_state(state_slot),
                 session,
                 controller,
                 ui,
                 runtime_handle,
-            ) {
-                RecoveryDisposition::Scheduled | RecoveryDisposition::InFlight => {}
-                RecoveryDisposition::Exhausted | RecoveryDisposition::Unavailable => {
-                    show_player_error(ui, error);
-                }
-            }
+            );
         }
         PlaybackEvent::Shutdown => tracing::info!("MPV playback shutdown event received"),
     }
@@ -4799,33 +4856,51 @@ fn language_label(language: Option<&str>) -> String {
     .to_owned()
 }
 
-fn send_or_show(
-    controller: &PlaybackController,
-    command: PlaybackCommand,
-    ui: &slint::Weak<MainWindow>,
+fn show_load_result(
+    ui: &MainWindow,
+    session: &Mutex<SessionState>,
+    attempt: LoadAttempt,
+    status: Option<&str>,
 ) {
-    if let Err(error) = controller.send(command) {
-        show_player_error(ui, error.to_string());
+    let loaded = {
+        let current = lock_session(session);
+        if current.load_id != attempt.id {
+            return;
+        }
+        current.media_loaded
+    };
+    if let Err(error) = attempt.result {
+        display_player_error(ui, error.to_string());
+        return;
     }
+    ui.set_player_error("".into());
+    if let Some(status) = status {
+        ui.set_player_status_message(status.into());
+    } else {
+        ui.set_player_ab_loop_a(-1.0);
+        ui.set_player_ab_loop_b(-1.0);
+    }
+    if !loaded {
+        ui.set_player_video_frame(slint::Image::default());
+        ui.set_player_has_video_frame(false);
+        ui.set_player_loading(true);
+        ui.set_player_buffering(false);
+        ui.set_player_buffering_percent(0.0);
+    }
+}
+
+fn display_player_error(ui: &MainWindow, message: String) {
+    tracing::error!(error = %message, "player error shown in UI");
+    ui.set_player_loading(false);
+    ui.set_player_buffering(false);
+    ui.set_player_has_video_frame(false);
+    ui.set_player_error(message.into());
 }
 
 fn log_command(result: Result<(), playback_mpv::MpvError>) {
     if let Err(error) = result {
         tracing::error!(%error, "MPV command failed");
     }
-}
-
-fn show_player_error(ui: &slint::Weak<MainWindow>, message: String) {
-    tracing::error!(error = %message, "player error shown in UI");
-    let ui = ui.clone();
-    let _ = slint::invoke_from_event_loop(move || {
-        if let Some(ui) = ui.upgrade() {
-            ui.set_player_loading(false);
-            ui.set_player_buffering(false);
-            ui.set_player_has_video_frame(false);
-            ui.set_player_error(message.into());
-        }
-    });
 }
 
 fn lock_session(session: &Mutex<SessionState>) -> std::sync::MutexGuard<'_, SessionState> {

@@ -1,4 +1,5 @@
 use std::{
+    collections::{HashSet, VecDeque},
     ffi::{CStr, c_char, c_int, c_void},
     fs,
     net::UdpSocket,
@@ -24,7 +25,7 @@ use crate::{
     spatial_audio::{OrenderProbe, probe_orender},
 };
 
-const ADD_SUBTITLE_COMMAND_REPLY_ID: u64 = 1;
+const MAX_SUBTITLE_REQUESTS: usize = 8;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AudioTrack {
@@ -229,6 +230,7 @@ fn finite_clamp(value: f32, fallback: f32, minimum: f32, maximum: f32) -> f32 {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlaybackState {
+    pub load_id: u64,
     pub loading: bool,
     pub loaded: bool,
     pub paused: bool,
@@ -267,6 +269,7 @@ pub struct PlaybackState {
 impl Default for PlaybackState {
     fn default() -> Self {
         Self {
+            load_id: 0,
             loading: false,
             loaded: false,
             paused: true,
@@ -317,8 +320,9 @@ pub enum EndReason {
 #[derive(Clone, Debug)]
 pub enum PlaybackEvent {
     State(Arc<PlaybackState>),
-    FileLoaded,
+    FileLoaded(u64),
     Ended {
+        load_id: u64,
         reason: EndReason,
         error: Option<String>,
     },
@@ -352,13 +356,17 @@ pub enum PlaybackEvent {
         message: String,
     },
     Warning(String),
-    Error(String),
+    Error {
+        load_id: u64,
+        message: String,
+    },
     Shutdown,
 }
 
 #[derive(Clone, Debug)]
 pub enum PlaybackCommand {
     Load {
+        load_id: u64,
         url: String,
         start_at: Option<f64>,
     },
@@ -376,10 +384,9 @@ pub enum PlaybackCommand {
     SetSecondarySubtitleTrack(Option<String>),
     SetAudioLanguage(String),
     SetSubtitleLanguage(String),
-    AddSubtitle {
-        url: String,
-        title: Option<String>,
-        language: Option<String>,
+    AddSubtitles {
+        load_id: u64,
+        tracks: Vec<SubtitleRequest>,
     },
     SetSubtitleDelay(i64),
     SetSubtitleScale(f64),
@@ -1191,6 +1198,54 @@ fn observe_properties(client: &MpvClient) -> Result<(), MpvError> {
     Ok(())
 }
 
+pub type SubtitleRequest = (String, Option<String>, Option<String>);
+
+#[derive(Default)]
+struct SubtitleQueue {
+    pending: VecDeque<SubtitleRequest>,
+    in_flight: HashSet<u64>,
+    next_id: u64,
+}
+
+impl SubtitleQueue {
+    fn submit(&mut self, mut send: impl FnMut(u64, SubtitleRequest) -> Result<(), MpvError>) {
+        // A successful async call occupies a slot until its matching MPV reply.
+        while self.in_flight.len() < MAX_SUBTITLE_REQUESTS {
+            let Some(track) = self.pending.pop_front() else {
+                break;
+            };
+            self.next_id = self.next_id.wrapping_add(1);
+            match send(self.next_id, track) {
+                Ok(()) => {
+                    self.in_flight.insert(self.next_id);
+                }
+                Err(error) => tracing::warn!(%error, "Could not enqueue subtitle"),
+            }
+        }
+    }
+
+    fn cancel(&mut self, mut abort: impl FnMut(u64)) {
+        self.pending.clear();
+        // Keep next_id monotonic. MPV can reply after cancellation.
+        for id in self.in_flight.drain() {
+            abort(id);
+        }
+    }
+}
+
+#[derive(Default)]
+struct LoadContext {
+    subtitles: SubtitleQueue,
+    playlist_id: Option<i64>,
+    stale_entry: bool,
+}
+
+impl LoadContext {
+    fn cancel(&mut self, client: &MpvClient) {
+        self.subtitles.cancel(|id| client.abort_async_command(id));
+    }
+}
+
 fn actor_loop(
     client: Arc<MpvClient>,
     receiver: Receiver<PlaybackCommand>,
@@ -1199,6 +1254,7 @@ fn actor_loop(
     mut spatial_audio: SpatialAudioRuntime,
 ) {
     let mut state = PlaybackState::default();
+    let mut load = LoadContext::default();
     let mut running = true;
 
     while running {
@@ -1206,8 +1262,14 @@ fn actor_loop(
         loop {
             match receiver.try_recv() {
                 Ok(command) => {
-                    running =
-                        handle_command(&client, command, &mut state, &sink, &mut spatial_audio);
+                    running = handle_command(
+                        &client,
+                        command,
+                        &mut state,
+                        &sink,
+                        &mut spatial_audio,
+                        &mut load,
+                    );
                     if !running {
                         break;
                     }
@@ -1223,11 +1285,32 @@ fn actor_loop(
             break;
         }
 
-        drain_events(&client, &mut state, &sink, &mut running, &spatial_audio);
+        drain_events(
+            &client,
+            &mut state,
+            &sink,
+            &mut running,
+            &spatial_audio,
+            &mut load,
+        );
+        if running && state.loaded {
+            load.subtitles.submit(|id, (url, title, language)| {
+                client.command_async(
+                    id,
+                    &[
+                        "sub-add",
+                        &url,
+                        "auto",
+                        title.as_deref().unwrap_or_default(),
+                        language.as_deref().unwrap_or_default(),
+                    ],
+                )
+            });
+        }
     }
 
     client.set_wakeup_callback(None, std::ptr::null_mut());
-    client.abort_async_command(ADD_SUBTITLE_COMMAND_REPLY_ID);
+    load.cancel(&client);
     let _ = client.command(&["stop"]);
     sink(PlaybackEvent::Shutdown);
 }
@@ -1280,15 +1363,24 @@ fn handle_command(
     state: &mut PlaybackState,
     sink: &Arc<dyn Fn(PlaybackEvent) + Send + Sync>,
     spatial_audio: &mut SpatialAudioRuntime,
+    load: &mut LoadContext,
 ) -> bool {
     let fatal_error = matches!(&command, PlaybackCommand::Load { .. });
     let result = match command {
-        PlaybackCommand::Load { url, start_at } => {
+        PlaybackCommand::Load {
+            load_id,
+            url,
+            start_at,
+        } => {
+            load.cancel(client);
+            load.stale_entry = true;
+            load.playlist_id = None;
             let hdr_mode = state.hdr_mode;
             let hdr_passthrough_available = state.hdr_passthrough_available;
             let spatial_audio_requested = state.spatial_audio_requested;
             let spatial_audio_applied = state.spatial_audio_applied;
             *state = PlaybackState {
+                load_id,
                 loading: true,
                 paused: false,
                 hdr_mode,
@@ -1305,9 +1397,12 @@ fn handle_command(
                     Some(options) => client.command(&["loadfile", &url, "replace", "-1", &options]),
                     None => client.command(&["loadfile", &url, "replace"]),
                 })
+                .map(|()| {
+                    load.playlist_id = client.get_i64("playlist/0/id").ok();
+                })
         }
         PlaybackCommand::Stop => {
-            client.abort_async_command(ADD_SUBTITLE_COMMAND_REPLY_ID);
+            load.cancel(client);
             client.command(&["stop"])
         }
         PlaybackCommand::SetPaused(paused) => client.set_flag("pause", paused),
@@ -1359,17 +1454,11 @@ fn handle_command(
         }
         PlaybackCommand::SetAudioLanguage(language) => client.set_string("alang", &language),
         PlaybackCommand::SetSubtitleLanguage(language) => client.set_string("slang", &language),
-        PlaybackCommand::AddSubtitle {
-            url,
-            title,
-            language,
-        } => {
-            let title = title.unwrap_or_default();
-            let language = language.unwrap_or_default();
-            client.command_async(
-                ADD_SUBTITLE_COMMAND_REPLY_ID,
-                &["sub-add", &url, "auto", &title, &language],
-            )
+        PlaybackCommand::AddSubtitles { load_id, tracks } => {
+            if state.loaded && state.load_id == load_id {
+                load.subtitles.pending.extend(tracks);
+            }
+            Ok(())
         }
         PlaybackCommand::SetSubtitleDelay(milliseconds) => {
             client.set_double("sub-delay", milliseconds as f64 / 1_000.0)
@@ -1512,7 +1601,10 @@ fn handle_command(
     };
     if let Err(error) = result {
         sink(if fatal_error {
-            PlaybackEvent::Error(error.to_string())
+            PlaybackEvent::Error {
+                load_id: state.load_id,
+                message: error.to_string(),
+            }
         } else {
             PlaybackEvent::Warning(error.to_string())
         });
@@ -1582,6 +1674,7 @@ fn drain_events(
     sink: &Arc<dyn Fn(PlaybackEvent) + Send + Sync>,
     running: &mut bool,
     spatial_audio: &SpatialAudioRuntime,
+    load: &mut LoadContext,
 ) {
     loop {
         let event = client.wait_event(0.0);
@@ -1592,24 +1685,34 @@ fn drain_events(
         let event = unsafe { &*event };
         match event.event_id {
             EVENT_NONE => return,
-            EVENT_COMMAND_REPLY if event.error < 0 => {
-                let error = client.api.operation_error(event.error).to_string();
-                sink(PlaybackEvent::Warning(error));
+            EVENT_COMMAND_REPLY => {
+                if load.subtitles.in_flight.remove(&event.reply_userdata) && event.error < 0 {
+                    let error = client.api.operation_error(event.error).to_string();
+                    sink(PlaybackEvent::Warning(error));
+                }
             }
-            EVENT_COMMAND_REPLY => {}
             EVENT_START_FILE => {
+                // SAFETY: MPV_EVENT_START_FILE carries mpv_event_start_file.
+                let entry = unsafe { event.data.cast::<crate::ffi::MpvEventStartFile>().as_ref() };
+                load.stale_entry = entry.is_some_and(|entry| {
+                    load.playlist_id
+                        .is_some_and(|id| id != entry.playlist_entry_id)
+                });
+                if load.stale_entry {
+                    continue;
+                }
                 state.loading = true;
                 state.loaded = false;
                 state.cache_buffering_percent = 0.0;
                 sink(PlaybackEvent::State(Arc::new(state.clone())));
             }
-            EVENT_FILE_LOADED => {
+            EVENT_FILE_LOADED if !load.stale_entry => {
                 state.loading = false;
                 state.loaded = true;
                 if state.spatial_audio_applied == SpatialAudioMode::OmniphonySpatial {
                     spatial_audio.send_live_controls();
                 }
-                sink(PlaybackEvent::FileLoaded);
+                sink(PlaybackEvent::FileLoaded(state.load_id));
                 sink(PlaybackEvent::State(Arc::new(state.clone())));
             }
             EVENT_PLAYBACK_RESTART => {
@@ -1649,10 +1752,13 @@ fn drain_events(
                 }
                 sink(PlaybackEvent::ClientMessage(args));
             }
-            EVENT_END_FILE => handle_end_file(client, event, state, sink),
-            EVENT_QUEUE_OVERFLOW => sink(PlaybackEvent::Warning(
-                "MPV event queue overflowed; playback state may be stale".to_owned(),
-            )),
+            EVENT_END_FILE => handle_end_file(client, event, state, sink, load),
+            EVENT_QUEUE_OVERFLOW => {
+                load.cancel(client);
+                sink(PlaybackEvent::Warning(
+                    "MPV event queue overflowed; playback state may be stale".to_owned(),
+                ));
+            }
             EVENT_SHUTDOWN => {
                 *running = false;
                 return;
@@ -1667,12 +1773,21 @@ fn handle_end_file(
     event: &MpvEvent,
     state: &mut PlaybackState,
     sink: &Arc<dyn Fn(PlaybackEvent) + Send + Sync>,
+    load: &mut LoadContext,
 ) {
     if event.data.is_null() {
         return;
     }
     // SAFETY: EVENT_END_FILE data is mpv_event_end_file for this event lifetime.
     let data = unsafe { &*(event.data as *const MpvEventEndFile) };
+    if load
+        .playlist_id
+        .is_some_and(|id| id != data.playlist_entry_id)
+    {
+        return;
+    }
+    load.cancel(client);
+    load.playlist_id = None;
     let reason = match data.reason {
         END_FILE_EOF => EndReason::Eof,
         END_FILE_STOP => EndReason::Stopped,
@@ -1686,7 +1801,11 @@ fn handle_end_file(
     state.loading = false;
     state.loaded = false;
     sink(PlaybackEvent::State(Arc::new(state.clone())));
-    sink(PlaybackEvent::Ended { reason, error });
+    sink(PlaybackEvent::Ended {
+        load_id: state.load_id,
+        reason,
+        error,
+    });
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2088,6 +2207,37 @@ fn node_flag(node: &MpvNode) -> Option<bool> {
 
 #[cfg(test)]
 mod logic_tests {
+    #[test]
+    fn subtitle_limit_counts_replies_and_ignores_cancelled_loads() {
+        let mut queue = super::SubtitleQueue::default();
+        queue
+            .pending
+            .extend((0..513).map(|i| (i.to_string(), None, None)));
+        let mut sent = Vec::new();
+        queue.submit(|id, _| {
+            sent.push(id);
+            Ok(())
+        });
+        assert_eq!(sent.len(), 8);
+        queue.submit(|_, _| panic!("no slots available"));
+        assert!(queue.in_flight.remove(&sent[0]));
+        queue.submit(|id, _| {
+            sent.push(id);
+            Ok(())
+        });
+        assert_eq!(sent.len(), 9);
+        let mut cancelled = Vec::new();
+        queue.cancel(|id| cancelled.push(id));
+        assert_eq!(cancelled.len(), 8);
+        assert!(queue.pending.is_empty());
+        queue.pending.push_back(("next".to_owned(), None, None));
+        queue.submit(|_, _| Ok(()));
+        for id in cancelled {
+            assert!(!queue.in_flight.remove(&id));
+        }
+        assert_eq!(queue.in_flight.len(), 1);
+    }
+
     use super::{
         Chapter, HdrMode, append_filter, escape_lavfi_value, hdr_properties,
         normalize_chapter_ends, prepend_decoder, validate_ab_loop,

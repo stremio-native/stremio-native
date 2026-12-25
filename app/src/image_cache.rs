@@ -20,6 +20,7 @@ type RefreshFn = Arc<dyn Fn(Vec<String>) + Send + Sync>;
 #[derive(Clone)]
 enum DownloadState {
     InProgress,
+    Missing(Instant),
     Failed { attempts: u32, retry_at: Instant },
 }
 
@@ -64,6 +65,19 @@ struct FetchQueue {
 
 pub fn set_refresh_callback(f: impl Fn(Vec<String>) + Send + Sync + 'static) {
     let _ = REFRESH_CALLBACK.set(Arc::new(f));
+}
+
+pub fn missing_art(url: &str) -> bool {
+    matches!(
+        download_state().get(url),
+        Some(DownloadState::Missing(until)) if until > Instant::now()
+    )
+}
+
+pub fn preferred_art<'a>(primary: Option<&'a Url>, fallback: Option<&'a Url>) -> Option<&'a Url> {
+    primary
+        .filter(|url| !missing_art(url.as_str()))
+        .or_else(|| fallback.filter(|url| !missing_art(url.as_str())))
 }
 
 pub fn get_poster_image(
@@ -216,6 +230,8 @@ fn schedule_fetch(url: String) {
     let now = Instant::now();
     let previous_attempts = match download_state().get(&url) {
         Some(DownloadState::InProgress) => return,
+        Some(DownloadState::Missing(until)) if until > now => return,
+        Some(DownloadState::Missing(_)) => 0,
         Some(DownloadState::Failed { retry_at, .. }) if retry_at > now => return,
         Some(DownloadState::Failed { attempts, .. }) => attempts,
         None => 0,
@@ -268,16 +284,20 @@ async fn process_fetch(job: FetchJob) {
     let result = match load_from_disk(&job.url).await {
         Some(buffer) => {
             crate::performance::counters().record_image_disk_hit();
-            Ok(buffer)
+            Ok(Some(buffer))
         }
         None => download_and_cache(&job.url).await,
     };
 
     match result {
-        Ok(buffer) => {
+        Ok(Some(buffer)) => {
             required_image_cache().insert(job.url.clone(), buffer.clone());
             image_cache().insert(job.url.clone(), buffer);
             download_state().invalidate(&job.url);
+            notify_ui_refresh(job.url);
+        }
+        Ok(None) => {
+            crate::performance::counters().record_image_failure();
             notify_ui_refresh(job.url);
         }
         Err(error) => {
@@ -333,13 +353,15 @@ async fn load_from_disk(url: &str) -> Option<ImageEntry> {
 }
 
 #[tracing::instrument(skip_all)]
-async fn download_and_cache(url: &str) -> Result<ImageEntry, String> {
+async fn download_and_cache(url: &str) -> Result<Option<ImageEntry>, String> {
     let _permit = network_semaphore()
         .clone()
         .acquire_owned()
         .await
         .map_err(|_| "image network queue closed".to_owned())?;
-    let bytes = download_with_retry(url).await?;
+    let Some(bytes) = download_with_retry(url).await? else {
+        return Ok(None);
+    };
     crate::performance::counters().record_image_download();
 
     let (decoded, bytes) = decode(bytes).await?;
@@ -349,10 +371,14 @@ async fn download_and_cache(url: &str) -> Result<ImageEntry, String> {
         Ok(Err(error)) => tracing::warn!(%error, "image cache write failed"),
         Err(error) => tracing::warn!(%error, "image cache writer stopped"),
     }
-    Ok(decoded)
+    Ok(Some(decoded))
 }
 
-async fn download_with_retry(url: &str) -> Result<Vec<u8>, String> {
+// Missing resources are cached separately from transient transport failures.
+async fn download_with_retry(url: &str) -> Result<Option<Vec<u8>>, String> {
+    if missing_art(url) {
+        return Ok(None);
+    }
     let mut last_error = "request was not attempted".to_owned();
 
     for attempt in 0..MAX_RETRY_ATTEMPTS {
@@ -369,6 +395,13 @@ async fn download_with_retry(url: &str) -> Result<Vec<u8>, String> {
         };
 
         if !response.status().is_success() {
+            if matches!(response.status().as_u16(), 404 | 410) {
+                download_state().insert(
+                    url.to_owned(),
+                    DownloadState::Missing(Instant::now() + Duration::from_secs(30 * 60)),
+                );
+                return Ok(None);
+            }
             last_error = format!("HTTP {}", response.status());
             if response.status().is_client_error() {
                 break;
@@ -415,7 +448,7 @@ async fn download_with_retry(url: &str) -> Result<Vec<u8>, String> {
             continue;
         }
         if !body.is_empty() {
-            return Ok(body);
+            return Ok(Some(body));
         }
         last_error = "empty image response".to_owned();
     }
@@ -502,6 +535,9 @@ fn decode_image(bytes: &[u8]) -> Result<ImageEntry, String> {
 }
 
 fn cache_root() -> PathBuf {
+    #[cfg(test)]
+    return std::env::temp_dir().join(format!("stremio-image-test-{}", std::process::id()));
+    #[cfg(not(test))]
     crate::paths::get().image_cache().to_path_buf()
 }
 
@@ -541,7 +577,7 @@ pub async fn cover_art_file(url: String) -> Option<PathBuf> {
     // Reuse the poster bytes already on disk when possible; otherwise fetch them.
     let source = match read_file_bytes(cache_path(&url)).await {
         Some(bytes) => bytes,
-        None => download_with_retry(&url).await.ok()?,
+        None => download_with_retry(&url).await.ok()??,
     };
 
     let output = png_path.clone();
@@ -739,6 +775,97 @@ mod tests {
         sanitized_url_for_log,
     };
     use image::ImageEncoder as _;
+
+    #[tokio::test]
+    async fn missing_poster_switches_existing_cards_without_refetching_for_smtc() {
+        use slint::Model;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let primary = format!("http://{addr}/poster");
+        let fallback = format!("http://{addr}/background");
+        let server = tokio::spawn(async move {
+            let mut png = vec![];
+            image::codecs::png::PngEncoder::new(&mut png)
+                .write_image(&[42, 60, 80, 255], 1, 1, image::ExtendedColorType::Rgba8)
+                .unwrap();
+            for (path, status, body) in [
+                ("/poster", "404 Not Found", &[][..]),
+                ("/background", "200 OK", png.as_slice()),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = String::new();
+                tokio::io::BufReader::new(&mut stream)
+                    .read_line(&mut request)
+                    .await
+                    .unwrap();
+                assert!(request.starts_with(&format!("GET {path} ")));
+                let headers = format!(
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(headers.as_bytes()).await.unwrap();
+                stream.write_all(body).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        });
+
+        let item = serde_json::from_value(serde_json::json!({
+            "id": "test", "type": "movie", "name": "Movie",
+            "poster": primary, "background": fallback
+        }))
+        .unwrap();
+        let card = crate::models::catalog_media_card(&item);
+        assert_eq!(card.poster_url.as_str(), primary);
+        let cards = slint::ModelRc::new(slint::VecModel::from(vec![card]));
+        assert!(
+            super::download_with_retry(&primary)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(super::missing_art(&primary));
+        assert!(super::cover_art_file(primary.clone()).await.is_none());
+        let bytes = super::download_with_retry(&fallback)
+            .await
+            .unwrap()
+            .unwrap();
+        server.await.unwrap();
+        required_image_cache().insert(fallback.clone(), decode_image(&bytes).unwrap());
+        assert_eq!(
+            crate::models::patch_cards(&cards, &Default::default(), &[primary.as_str()].into()),
+            1
+        );
+        let updated = cards.row_data(0).unwrap();
+        assert_eq!(updated.poster_url.as_str(), fallback);
+        assert_eq!(updated.poster.size().width, 1);
+        assert_eq!(
+            crate::models::catalog_media_card(&item).poster_url.as_str(),
+            fallback
+        );
+        super::download_state().invalidate(&primary);
+        required_image_cache().invalidate(&fallback);
+    }
+
+    #[test]
+    fn missing_art_uses_fallback_until_expiry() {
+        use super::{Duration, Instant, Url};
+        let primary = Url::parse("https://example.org/primary.jpg").unwrap();
+        let other = Url::parse("https://example.org/alternative.jpg").unwrap();
+        let choose = || super::preferred_art(Some(&primary), Some(&other));
+        assert_eq!(choose(), Some(&primary));
+        super::download_state().insert(
+            primary.to_string(),
+            super::DownloadState::Missing(Instant::now() + Duration::from_secs(60)),
+        );
+        assert_eq!(choose(), Some(&other));
+        super::download_state().insert(
+            primary.to_string(),
+            super::DownloadState::Missing(Instant::now()),
+        );
+        assert_eq!(choose(), Some(&primary));
+        super::download_state().invalidate(primary.as_str());
+    }
 
     #[test]
     fn cache_path_is_stable_and_sharded() {

@@ -417,6 +417,13 @@ pub fn sync<F: LibraryFilter>(
     }
     for item in &raw_items {
         fingerprint.str(&item.id);
+        fingerprint.optional_str(item.state.video_id.as_deref());
+        fingerprint.bool(item.state.time_offset > 0);
+        fingerprint.bool(super::has_saved_stream(
+            &saved_stream_keys,
+            &item.id,
+            item.state.video_id.as_deref(),
+        ));
         fingerprint.str(&item.r#type);
         fingerprint.optional_str(item.behavior_hints.default_video_id.as_deref());
         fingerprint.bool(item.watched());
@@ -464,6 +471,7 @@ pub fn sync<F: LibraryFilter>(
                     .map(url::Url::as_str)
                     .unwrap_or_default()
                     .into(),
+                fallback_url: Default::default(),
                 poster: crate::image_cache::get_cached_image(&item.poster),
                 description: item.r#type.as_str().into(),
                 show_checkmark: item.watched(),
@@ -477,12 +485,11 @@ pub fn sync<F: LibraryFilter>(
                         .min(99),
                 )
                 .unwrap_or(99),
-                can_play: item.state.video_id.as_ref().is_some_and(|video_id| {
-                    saved_stream_keys.contains(&StreamsItemKey {
-                        meta_id: item.id.clone(),
-                        video_id: video_id.clone(),
-                    })
-                }),
+                can_play: super::has_saved_stream(
+                    &saved_stream_keys,
+                    &item.id,
+                    item.state.video_id.as_deref(),
+                ),
             });
         }
         visible_items

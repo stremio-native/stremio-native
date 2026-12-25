@@ -171,6 +171,11 @@ pub struct MpvEventClientMessage {
 }
 
 #[repr(C)]
+pub struct MpvEventStartFile {
+    pub playlist_entry_id: i64,
+}
+
+#[repr(C)]
 pub struct MpvEventEndFile {
     pub reason: c_int,
     pub error: c_int,

@@ -355,6 +355,7 @@ pub async fn project(ui_weak: slint::Weak<crate::MainWindow>) {
                             video_id: "".into(),
                             title: item.title.into(),
                             poster_url: "".into(),
+                            fallback_url: "".into(),
                             poster: slint::Image::default(),
                             description: description.into(),
                             show_checkmark: false,
