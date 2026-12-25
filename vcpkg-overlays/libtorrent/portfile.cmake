@@ -52,6 +52,18 @@ vcpkg_from_github(
 
 file(COPY "${TRYSIGNAL_SOURCE_PATH}/" DESTINATION "${SOURCE_PATH}/deps/try_signal")
 
+# MSVC 19.52 with /O2 /arch:AVX2 emits an aligned load for the unaligned
+# IPv6 address inside a set node. It crashes in ip_filter::empty() on the
+# very first session. Keep the workaround local to that translation unit.
+if(VCPKG_TARGET_IS_WINDOWS AND VCPKG_TARGET_ARCHITECTURE STREQUAL "x64")
+    file(APPEND "${SOURCE_PATH}/CMakeLists.txt" [=[
+
+if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND MSVC_VERSION EQUAL 1952)
+    set_property(SOURCE src/ip_filter.cpp APPEND PROPERTY COMPILE_OPTIONS /Od /Oi-)
+endif()
+]=])
+endif()
+
 vcpkg_cmake_configure(
     SOURCE_PATH "${SOURCE_PATH}"
     OPTIONS
